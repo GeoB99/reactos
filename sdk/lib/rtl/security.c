@@ -12,7 +12,136 @@
 #define NDEBUG
 #include <debug.h>
 
+#include "../../ntoskrnl/include/internal/se.h"
+
 /* PRIVATE FUNCTIONS **********************************************************/
+
+static
+NTSTATUS
+RtlpCaptureClientSecurityInfo(
+    _In_opt_ HANDLE TokenHandle,
+    _In_opt_ PSECURITY_DESCRIPTOR CreatorDescriptor,
+    _In_ KPROCESSOR_MODE PreviousMode,
+    _In_ ULONG AutoInheritFlags,
+    _Outptr_ PRTL_CLIENT_SECURITY_CAPTURE_INFORMATION *CaptureInfo)
+{
+    ULONG BufferLength;
+    BOOLEAN ServerAcl = FALSE, UntrustedDacl = FALSE;
+    PRTL_CLIENT_SECURITY_CAPTURE_INFORMATION Info;
+    NTSTATUS Status;
+
+    *CaptureInfo = NULL;
+
+    if (CreatorDescriptor != NULL)
+    {
+        if (CreatorDescriptor->Control & SE_SERVER_SECURITY)
+        {
+            ServerAcl = TRUE;
+        }
+
+        if (CreatorDescriptor->Control & SE_UNTRUSTED_DACL)
+        {
+            UntrustedDacl = TRUE;
+        }
+    }
+
+    /*
+     * The Se subsystem of the kernel directly passes the token from
+     * the client's security subject context. Assert ourselves we did
+     * not get a bogus token.
+     */
+    if (PreviousMode == KernelMode)
+    {
+        ASSERT(Token);
+        Info = RtlpAllocateMemory(sizeof(RTL_CLIENT_SECURITY_CAPTURE_INFORMATION),
+                                  TAG_CLIENT_SECURITY_CAPTURE_INFO);
+        if (Info == NULL)
+        {
+            DPRINT1("Failed to allocate memory for client's security capture info\n");
+            return STATUS_NO_MEMORY;
+        }
+
+        Info->Flags |= RTL_CSC_KERNEL_DATA;
+        if (ServerAcl)
+        {
+            Info->Flags |= RTL_CSC_SERVER;
+        }
+
+        if (UntrustedDacl)
+        {
+            Info->Flags |= RTL_CSC_UNTRUSTED_DACL;
+        }
+
+        Info->Token = Token;
+        return STATUS_SUCCESS;
+    }
+
+    /*
+     * This is an operation coming from UM, an access token might be
+     * passed or not depending if both SEF_AVOID_PRIVILEGE_CHECK and
+     * SEF_AVOID_OWNER_CHECK are passed. Only in that case we don't care
+     * about the client whose on his behalf is creating security for the
+     * object. Otherwise we seriously need his token.
+     */
+    if (!TokenHandle)
+    {
+        if (AutoInheritFlags & ~(SEF_AVOID_OWNER_CHECK |
+                                 SEF_AVOID_PRIVILEGE_CHECK))
+        {
+            DPRINT1("The client needs to pass its token for owner and/or privilege checks when creating security for an object\n");
+            return STATUS_NO_TOKEN;
+        }
+
+        return STATUS_SUCCESS;
+    }
+
+
+    return Status;
+}
+
+static
+BOOLEAN
+RtlpCanAutoInheritFromParentSD(
+    _In_opt_ PSECURITY_DESCRIPTOR ParentDescriptor,
+    _In_ ULONG AutoInheritFlags,
+    _Outptr_ PULONG *NewAutoInheritFlags)
+{
+    PISECURITY_DESCRIPTOR ParentSd = ParentDescriptor;
+    *NewAutoInheritFlags = AutoInheritFlags;
+
+    /* No parent descriptor then we simply can't auto inherit anything */
+    if (!ParentSd)
+    {
+        return FALSE;
+    }
+
+    /* The caller already explicitly wants to inherit ACEs from the parent */
+    if (AutoInheritFlags & SEF_DACL_AUTO_INHERIT ||
+        AutoInheritFlags & SEF_SACL_AUTO_INHERIT)
+    {
+        return TRUE;
+    }
+
+    /* Mark the auto inherit bit if a DACL or SACL was auto inherited before */
+    if (ParentSd->Control & SE_DACL_AUTO_INHERITED)
+    {
+        *NewAutoInheritFlags |= SEF_DACL_AUTO_INHERIT;
+    }
+
+    if (ParentSd->Control & SE_SACL_AUTO_INHERITED)
+    {
+        *NewAutoInheritFlags |= SEF_SACL_AUTO_INHERIT;
+    }
+
+    /* If we at least can inherit the DACL or SACL then by definition we can inherit from the parent SD */
+    if (*NewAutoInheritFlags & SEF_DACL_AUTO_INHERIT ||
+        *NewAutoInheritFlags & SEF_SACL_AUTO_INHERIT)
+    {
+        return TRUE;
+    }
+
+    return FALSE;
+}
 
 NTSTATUS
 NTAPI
@@ -199,20 +328,107 @@ done:
     return Status;
 }
 
+static
 NTSTATUS
-NTAPI
-RtlpNewSecurityObject(IN PSECURITY_DESCRIPTOR ParentDescriptor,
-                      IN PSECURITY_DESCRIPTOR CreatorDescriptor,
-                      OUT PSECURITY_DESCRIPTOR *NewDescriptor,
-                      IN LPGUID *ObjectTypes,
-                      IN ULONG GuidCount,
-                      IN BOOLEAN IsDirectoryObject,
-                      IN ULONG AutoInheritFlags,
-                      IN HANDLE Token,
-                      IN PGENERIC_MAPPING GenericMapping)
+RtlpNewSecurityObject(
+    _In_opt_ PSECURITY_DESCRIPTOR ParentDescriptor,
+    _In_opt_ PSECURITY_DESCRIPTOR CreatorDescriptor,
+    _Out_ PSECURITY_DESCRIPTOR *NewDescriptor,
+    _In_opt_ LPGUID *ObjectTypes,
+    _In_ ULONG GuidCount,
+    _In_ BOOLEAN IsDirectoryObject,
+    _In_ ULONG AutoInheritFlags,
+    _In_opt_ HANDLE Token,
+    _Inout_ PGENERIC_MAPPING GenericMapping)
 {
-    UNIMPLEMENTED;
-    return STATUS_NOT_IMPLEMENTED;
+    PTOKEN ClientToken;
+    PTOKEN_STATISTICS TokenStats;
+    SECURITY_IMPERSONATION_LEVEL Level;
+    TOKEN_TYPE Type;
+    ULONG CachedInheritFlags;
+    BOOLEAN InfoPassed, CanAutoInherit;
+    PISECURITY_DESCRIPTOR_RELATIVE NewSd;
+    ULONG OwnerLength, GroupLength, DaclLength, SaclLength;
+    PSID Owner = NULL, Group = NULL;
+    PACL ParentAcl, Dacl = NULL, Sacl = NULL;
+    KPROCESSOR_MODE PreviousMode = RtlpGetMode();
+    NTSTATUS Status;
+
+    PAGED_CODE_RTL();
+
+    /* This operation is coming from UM, probe the inputs */
+    if (PreviousMode == UserMode)
+    {
+        if (ParentDescriptor != NULL)
+        {
+            ProbeForRead(ParentDescriptor, sizeof(SECURITY_DESCRIPTOR_RELATIVE), sizeof(ULONG));
+        }
+
+        if (CreatorDescriptor != NULL)
+        {
+            ProbeForRead(CreatorDescriptor, sizeof(SECURITY_DESCRIPTOR_RELATIVE), sizeof(ULONG));
+        }
+
+        if (ObjectTypes != NULL)
+        {
+            ProbeForRead(GuidCount, sizeof(ULONG), sizeof(ULONG));
+            ProbeForRead(ObjectTypes, sizeof(GUID), sizeof(ULONG));
+        }
+
+        if (Token != NULL)
+        {
+            ProbeForReadHandle(Token);
+        }
+
+        ProbeForWritePointer(NewDescriptor);
+        ProbeForRead(GenericMapping, sizeof(GENERIC_MAPPING), sizeof(ULONG));
+    }
+
+    /* Grab the token of the client who's creating security info for the object */
+    Status = RtlpCaptureClientSecurityInfo(Token,
+                                           PreviousMode,
+                                           AutoInheritFlags,
+                                           &InfoPassed,
+                                           &ClientToken,
+                                           &TokenStats);
+    if (!NT_SUCCESS(Status))
+    {
+        DPRINT1("Failed to create new security for the object (Status 0x%lx)\n", Status);
+        return Status;
+    }
+
+    /* Determine if we're allowed to inherit the ACEs from the parent descriptor */
+    CanAutoInherit = RtlpCanAutoInheritFromParentSD(ParentDescriptor,
+                                                    AutoInheritFlags,
+                                                    &CachedInheritFlags);
+
+    /*
+     * Clients who setup security for a newly born object whose their security context
+     * themselves is impersonated, in other words they actually have their identity
+     * depend on the original client that is impersonated, cannot setup security for
+     * the new object if they cannot propagate their own information to the new object.
+     */
+    if (InfoPassed)
+    {
+        if (ClientToken != NULL)
+        {
+            Level = ClientToken->ImpersonationLevel;
+            Type = ClientToken->TokenType;
+        }
+        else
+        {
+            Level = TokenStats->ImpersonationLevel;
+            Type = TokenStats->TokenType;
+        }
+
+        if (Type != TokenPrimary && Level < SecurityIdentification)
+        {
+            DPRINT1("Cannot setup security for new object from an anonymous client\n");
+            return STATUS_BAD_IMPERSONATION_LEVEL;
+        }
+    }
+
+    return Status;
 }
 
 NTSTATUS

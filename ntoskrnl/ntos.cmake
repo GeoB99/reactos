@@ -282,6 +282,7 @@ list(APPEND SOURCE
     ${REACTOS_SOURCE_DIR}/ntoskrnl/se/access.c
     ${REACTOS_SOURCE_DIR}/ntoskrnl/se/accesschk.c
     ${REACTOS_SOURCE_DIR}/ntoskrnl/se/acl.c
+    ${REACTOS_SOURCE_DIR}/ntoskrnl/se/assign.c
     ${REACTOS_SOURCE_DIR}/ntoskrnl/se/audit.c
     ${REACTOS_SOURCE_DIR}/ntoskrnl/se/client.c
     ${REACTOS_SOURCE_DIR}/ntoskrnl/se/objtype.c

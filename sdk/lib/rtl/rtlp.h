@@ -256,10 +256,11 @@ typedef struct _RTL_BITMAP_RUN64
     ULONG64 NumberOfBits;
 } RTL_BITMAP_RUN64, *PRTL_BITMAP_RUN64;
 
-/* Tags for the String Allocators */
-#define TAG_USTR        'RTSU'
-#define TAG_ASTR        'RTSA'
-#define TAG_OSTR        'RTSO'
+/* RTL tags */
+#define TAG_USTR                         'RTSU'
+#define TAG_ASTR                         'RTSA'
+#define TAG_OSTR                         'RTSO'
+#define TAG_CLIENT_SECURITY_CAPTURE_INFO 'ICSC'
 
 /* nls.c */
 WCHAR
@@ -281,6 +282,27 @@ PVOID
 NTAPI
 RtlpDebugBufferCommit(_Inout_ PRTL_DEBUG_INFORMATION Buffer,
                       _In_ SIZE_T Size);
+
+/* security.c */
+
+#define RTL_CSC_KERNEL_DATA     0x0
+#define RTL_CSC_USER_DATA       0x2
+#define RTL_CSC_SERVER          0x4
+#define RTL_CSC_UNTRUSTED_DACL  0x6
+
+typedef struct _RTL_CLIENT_SECURITY_CAPTURE_INFORMATION
+{
+    ULONG Flags;
+    PTOKEN Token;
+    union
+    {
+        TOKEN_STATISTICS Stats;
+        TOKEN_OWNER Owner;
+        TOKEN_USER User;
+        TOKEN_PRIMARY_GROUP PrimaryGroup;
+        TOKEN_DEFAULT_DACL DefaultDacl;
+    } UserInfo;
+} RTL_CLIENT_SECURITY_CAPTURE_INFORMATION, *PRTL_CLIENT_SECURITY_CAPTURE_INFORMATION;
 
 #endif /* !_BLDR_ */
 
